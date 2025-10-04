@@ -1,0 +1,97 @@
+name: CI-CD
+
+on:
+  push:
+    branches: ["main"]
+
+permissions:
+  id-token: write   # needed for OIDC → AWS STS
+  contents: read
+
+jobs:
+  build_test_scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt
+          pip install pytest bandit pip-audit checkov
+
+
+      - name: Run tests
+        run: pytest -q
+
+
+      - name: SAST (Bandit)
+        run: bandit -q -r app || true # demo: don't fail build; tighten later
+
+
+      - name: Dependency scan (pip-audit)
+        run: pip-audit || true
+
+
+      - name: IaC scan (Checkov)
+        run: checkov -d . || true
+
+
+      - name: Build Docker image
+        run: |
+          IMAGE_URI=${{ env.AWS_ACCOUNT }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.REPO_NAME }}:${{ github.sha }}
+          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+          docker build -t $IMAGE_URI .
+
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.AWS_ACCOUNT }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.REPO_NAME }}:${{ github.sha }}
+          format: 'table'
+          exit-code: '0' # demo: report only; in prod fail on HIGH/CRITICAL
+
+
+      - name: Configure AWS creds (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT }}:role/gha-ci-cd-role
+          aws-region: ${{ env.AWS_REGION }}
+
+
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+
+      - name: Push image to ECR
+        run: |
+          docker push ${{ env.AWS_ACCOUNT }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.REPO_NAME }}:${{ github.sha }}
+          # also tag 'latest' for easy demo updates
+          docker tag ${{ env.AWS_ACCOUNT }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.REPO_NAME }}:${{ github.sha }} \
+                     ${{ env.AWS_ACCOUNT }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.REPO_NAME }}:latest
+          docker push ${{ env.AWS_ACCOUNT }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.REPO_NAME }}:latest
+
+
+      - name: Update Kubeconfig
+        run: aws eks update-kubeconfig --name ${{ env.CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
+
+
+      - name: Deploy to EKS
+        run: |
+        # Patch image in the manifest on-the-fly (demo).
+        sed -e "s#ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/demo-flask:latest#${{ env.AWS_ACCOUNT }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.REPO_NAME }}:${{ github.sha }}#" \
+        k8s/deployment.yaml | kubectl apply -f -
+        kubectl apply -f k8s/service.yaml
+        kubectl rollout status deploy/demo-flask -n demo --timeout=120s
+  env:
+    AWS_ACCOUNT: 792854190932
+    AWS_REGION: us-east-1
+    REPO_NAME: demo-flask
+    CLUSTER_NAME: demo-eks
